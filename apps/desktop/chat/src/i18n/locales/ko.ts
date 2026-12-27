@@ -403,6 +403,7 @@ export const ko: Words = {
   },
   turnFrame: {
     background: '백그라운드 작업이 끝나 에이전트가 이어서 처리했습니다',
+    viaClaude: 'Claude를 통해',
     balance: '{provider}: 잔액 부족',
     copied: '복사됨',
     copy: '답변 복사',

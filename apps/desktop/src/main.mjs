@@ -28,6 +28,7 @@ import { PAGE_FAILURE_WORDS } from './i18n/page-failure.mjs';
 import { applicationMenuTemplate } from './menu.mjs';
 import { registerLocalAgentIpc } from './local-agents-ipc.mjs';
 import { readPreferences, registerChatIpc } from './chat-ipc.mjs';
+import { startClaudeBridge } from './claude-bridge.mjs';
 import { registerSkillsIpc } from './skills-ipc.mjs';
 import { createConnectors, registerConnectorsIpc } from './connectors.mjs';
 import { createRoster } from './agent-roster.mjs';
@@ -153,6 +154,8 @@ const tellFfmpeg = (state) => { ffmpegFound = state; broadcast('desktop:ffmpeg',
 let updates = null;
 let quitting = false;
 let studioRestartsOnExit;
+/** @type {Awaited<ReturnType<typeof startClaudeBridge>> | null} */
+let claudeBridge = null;
 function markQuitting() {
   quitting = true;
   studioRestartsOnExit?.stop();
@@ -801,6 +804,25 @@ async function start() {
     if (!fromPage(event)) throw new Error('not the window\'s page');
     return fn(tabOf(event.sender), opts ?? {});
   });
+  /* Claude Code's door (claude-bridge.mjs): what it gives a project's chat, and how the turn goes */
+  const projectOfPage = (self) => (self ? tabs?.get(self)?.projectId ?? null : null);
+  tabHandle('desktop:claude:take', (self) => {
+    const projectId = projectOfPage(self);
+    return projectId && claudeBridge ? claudeBridge.take(projectId) : [];
+  });
+  tabHandle('desktop:claude:report', (self, report) => {
+    const projectId = projectOfPage(self);
+    return { ok: Boolean(projectId && claudeBridge?.report(projectId, report)) };
+  });
+  startClaudeBridge({
+    dir: DATA,
+    projects: async () => { const { projects } = await studioApi('/api/projects'); return projects.filter((p) => !projectGone(projects, p.id)); },
+    open: (projectId) => newTab(projectId),
+    poke: (projectId) => {
+      for (const tab of tabs?.list() ?? []) if (tab.projectId === projectId) views.get(tab.id)?.webContents.send('desktop:claude:poke');
+    },
+    log,
+  }).then((door) => { claudeBridge = door; }, (error) => log(`claude bridge: not open (${error?.message ?? error})\n`));
   tabHandle('desktop:tabs:list', (self) => ({ self, tabs: tabs?.list() ?? [] }));
   tabHandle('desktop:tabs:new', (_self, { projectId }) => { newTab(projectId); return { ok: true }; });
   tabHandle('desktop:tabs:show', (_self, { id }) => { showTab(String(id)); return { ok: true }; });
@@ -869,7 +891,7 @@ async function start() {
       return response === 0 ? 'once' : response === 1 ? 'always' : 'no';
     },
   });
-  app.on('will-quit', () => { void connectors.close(); });
+  app.on('will-quit', () => { void connectors.close(); claudeBridge?.close(); });
   localAgents = registerLocalAgentIpc(ipcMain, {
     trusted: fromPage,
     log,

@@ -30,6 +30,7 @@ interface Native {
   /* the window's tabs (src/tabs.mjs) */
   tabs: NonNullable<StudioHost['tabs']>;
   localAgents: Record<string, unknown>;
+  claude: Record<string, unknown>;
   chat: Record<string, (...args: never[]) => Promise<unknown>>;
   /* the composer's Skills button (src/skills-ipc.mjs) */
   skills: Record<string, (...args: never[]) => Promise<unknown>>;
@@ -406,6 +407,7 @@ function commandFor(ref: StudioRef): StudioCommand {
     refreshModels: native.agents.refreshModels,
   },
   localAgents: native.localAgents,
+  claude: native.claude,
   openSettings: (section: string) => command?.({ type: 'settings', section: section === 'providers' ? 'providers' : 'agents' }),
   async hello() {
     const h = await ready;

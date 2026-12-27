@@ -104,6 +104,13 @@ contextBridge.exposeInMainWorld('openfilmNative', {
     onEvent: on('desktop:local-agents:event'),
   },
 
+  /* Claude Code's door (claude-bridge.mjs): the commands for this project's chat, and how its turn goes */
+  claude: {
+    take: () => ipcRenderer.invoke('desktop:claude:take', {}),
+    report: invoke('desktop:claude:report'),
+    onPoke: on('desktop:claude:poke'),
+  },
+
   /* the chat's record of a project (chat-store.mjs): conversations, finished turns (.film/chat), each turn's log (.film/logs) */
   chat: {
     load: (project) => ipcRenderer.invoke('desktop:chat:load', { project }),

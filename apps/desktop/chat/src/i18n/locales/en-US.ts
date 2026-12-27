@@ -408,6 +408,7 @@ export const enUS = {
   },
   turnFrame: {
     background: 'A background task finished; the agent went on',
+    viaClaude: 'via Claude',
     balance: '{provider}: not enough balance',
     copied: 'Copied',
     copy: 'Copy reply',

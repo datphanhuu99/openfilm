@@ -407,6 +407,7 @@ export const ja: Words = {
   },
   turnFrame: {
     background: 'バックグラウンドのタスクが終わり、エージェントが続けました',
+    viaClaude: 'Claude 経由',
     balance: '{provider}：残高が不足しています',
     copied: 'コピーしました',
     copy: '返信をコピー',

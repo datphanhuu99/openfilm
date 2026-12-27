@@ -407,6 +407,7 @@ export const es: Words = {
   },
   turnFrame: {
     background: 'Terminó una tarea en segundo plano; el agente siguió',
+    viaClaude: 'vía Claude',
     balance: '{provider}: saldo insuficiente',
     copied: 'Copiado',
     copy: 'Copiar respuesta',

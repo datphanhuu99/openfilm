@@ -407,6 +407,7 @@ export const zhCN: Words = {
   },
   turnFrame: {
     background: '后台任务完成了，agent 接着处理',
+    viaClaude: '来自 Claude',
     balance: '{provider}：余额不足',
     copied: '已复制',
     copy: '复制回复',

@@ -55,7 +55,7 @@ import {
   type LocalAgentTurn,
   type LocalTranscriptStore,
 } from '@/lib/local-agent-run';
-import { desktopBridge, type LocalAgentFailure, type LocalAgentId, type LocalAgentTurnMeta, type ModelConnectionFailure, type PromptImage } from '@/lib/desktop-bridge';
+import { desktopBridge, type ClaudeCommand, type LocalAgentFailure, type LocalAgentId, type LocalAgentTurnMeta, type ModelConnectionFailure, type PromptImage } from '@/lib/desktop-bridge';
 import { withInterruptedTask } from '@/lib/conversation-so-far';
 import { referencePictures } from '@/lib/ref-pictures';
 import type { TurnFileChanges } from '@/lib/file-changes';
@@ -96,10 +96,21 @@ interface ChatMessage {
   files: Array<Omit<DesktopAttachment, 'file' | 'previewUrl'>>;
   skills: string[];
   stage: StudioSelection['stage'] | null;
+  /** came through Claude Code's door, not the composer: shown with a small tag */
+  via?: 'claude';
 }
 
 /** A stop during preparation leaves the original message ready to send when the task is continued. */
 type ChatTurn = Turn & { unsent?: ChatMessage; modelConnection?: ModelConnectionFailure };
+
+/** What the agent said last: the text rows at the end of its turn (a reply may be several paragraphs). */
+function lastReply(items: TranscriptItem[]): string {
+  let end = items.length;
+  while (end > 0 && items[end - 1]!.kind !== 'text') end -= 1;
+  let start = end;
+  while (start > 0 && items[start - 1]!.kind === 'text') start -= 1;
+  return items.slice(start, end).map((item) => item.text ?? '').join('\n\n').trim();
+}
 
 const isActive = (turn: Turn | undefined) => turn?.status === 'generating' || turn?.status === 'failing' || turn?.status === 'canceling';
 const STOPPED = { status: 'cancelled', cancelReason: 'user' } as const;
@@ -800,8 +811,8 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     id: string, instruction: string, promptDisplay: Turn['promptDisplay'] | null, attachments: Turn['attachments'] = [],
     /* a turn the agent started by itself (a background task of its own came back): in its own conversation, maybe not
        the one shown, by the agent of that session */
-    { conversation = sessionId, by = agent, origin, recovery, message, handoff = false }: {
-      conversation?: string; by?: LocalAgentId; origin?: 'background'; recovery?: ChatTurn; message?: ChatMessage; handoff?: boolean;
+    { conversation = sessionId, by = agent, origin, recovery, message, handoff = false, via }: {
+      conversation?: string; by?: LocalAgentId; origin?: 'background'; recovery?: ChatTurn; message?: ChatMessage; handoff?: boolean; via?: 'claude';
     } = {},
   ): { turn: LocalAgentTurn; meta: LocalAgentTurnMeta; prefs: Record<string, unknown>; ready: Promise<boolean>; markSent: () => void } {
     const previous = origin ? [] : runningLocalTurns(projectKey).filter((entry) => entry.id !== id);
@@ -845,6 +856,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
       ...(attachments?.length ? { attachments } : {}),
       localAgent,
       ...(origin ? { origin } : {}),
+      ...(via ? { via } : {}),
     } as Turn;
     if (shown) setTurns((list) => mergeAssetLists([started], list));
     /* the conversation is named by the words: a reference reads as its name there, not as "[1: name]" */
@@ -1032,7 +1044,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
         said: kept.said,
       })));
     if (conversation === shownSession.current) thread.scrollToBottom({ smooth: true });
-    return runTurn(openTurn(id, instruction, display, turnAttachments(files), { conversation, by, recovery, message }), prepared, message);
+    return runTurn(openTurn(id, instruction, display, turnAttachments(files), { conversation, by, recovery, message, via: message.via }), prepared, message);
   }
 
   function submitFollowUp(): void {
@@ -1077,6 +1089,43 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     const files = composerFiles.take(attached.map((f) => f.id), otherDraftFiles);
     void sendMessage(message, files);
   }
+
+  /* Claude Code's door (src/claude-bridge.mjs): what it gave this project's chat is sent as the person's own message, in
+     the conversation shown, and the door is told how the turn goes. Its id there is kept to stop the turn by it */
+  const claudeTurns = React.useRef(new Map<string, string>());
+  const claudeNow = React.useRef<(command: ClaudeCommand) => void>(() => {});
+  claudeNow.current = (command) => {
+    const door = desktopBridge()?.claude;
+    if (!door) return;
+    const tell = (report: Omit<Parameters<typeof door.report>[0], 'turnId'>) => { void door.report({ turnId: command.turnId, ...report }).catch(() => {}); };
+    if (command.type === 'cancel') {
+      const id = claudeTurns.current.get(command.turnId);
+      if (id) stopTurn(id);
+      return;
+    }
+    if (runningLocalTurns(projectKey).length) { tell({ state: 'error', error: 'an agent is already working in this project' }); return; }
+    const id = makeLocalAgentTurnId();
+    const conversation = shownSession.current;
+    claudeTurns.current.set(command.turnId, id);
+    tell({ state: 'running' });
+    void sendMessage({
+      id, sessionId: conversation, agent: command.agent as LocalAgentId, instruction: command.text,
+      display: buildPromptDisplay(command.text, []), refs: [], skills: [], files: [], stage: null, via: 'claude',
+    }).then(() => {
+      claudeTurns.current.delete(command.turnId);
+      const kept = loadLocalAgentTurns(projectKey, conversation).find((entry) => entry.turn.id === id)?.turn;
+      if (kept?.status === 'cancelled') tell({ state: 'cancelled' });
+      else if (kept?.status === 'error') tell({ state: 'error', error: kept.error ?? 'the agent failed' });
+      else tell({ state: 'done', result: lastReply(localAgentTurn(id)?.items ?? []) });
+    });
+  };
+  React.useEffect(() => {
+    const door = desktopBridge()?.claude;
+    if (!door || !chatRestored) return undefined;
+    const pull = () => { void door.take().then((commands) => commands.forEach((command) => claudeNow.current(command)), () => {}); };
+    pull();
+    return door.onPoke(pull);
+  }, [chatRestored]);
 
   const allRunning = useRunningLocalTurns();
   const running = React.useMemo(

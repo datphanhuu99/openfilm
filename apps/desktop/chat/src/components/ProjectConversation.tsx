@@ -354,6 +354,7 @@ const ConversationTurn = React.memo(function ConversationTurn({
           ) : null}
         </div>
       </div>
+      {entry.via === 'claude' ? <span className="self-end text-[11px] text-[var(--text-faint)]">{t('turnFrame.viaClaude')}</span> : null}
       <PromptFooter entry={entry} />
       </div>
       )}

@@ -50,6 +50,8 @@ export interface ProjectVersionEntry {
   undoable?: boolean;
   /** 'background': the agent started it by itself, a background task of its own having come back (no message) */
   origin?: 'background';
+  /** 'claude': the message came through Claude Code's door (src/claude-bridge.mjs), not from the composer */
+  via?: 'claude';
 }
 
 /** Longest believable turn: anything longer most likely means a later write touched updatedAt. */
@@ -114,6 +116,7 @@ export function deriveProjectTurns(
       ...(fileChanges ? { fileChanges } : {}),
       ...((asset as Turn & { undoable?: unknown }).undoable === true ? { undoable: true } : {}),
       ...((asset as Turn & { origin?: unknown }).origin === 'background' ? { origin: 'background' as const } : {}),
+      ...((asset as Turn & { via?: unknown }).via === 'claude' ? { via: 'claude' as const } : {}),
     };
   });
 }

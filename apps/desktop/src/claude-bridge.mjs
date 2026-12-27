@@ -1,0 +1,237 @@
+/**
+ * The door Claude Code (or any tool on this machine) gives work through: a small HTTP server on 127.0.0.1, on a
+ * random port, behind a random token. `{ port, token, pid }` is kept in a file of the app's data folder (0600) for as
+ * long as the door is open, which is how scripts/claude-mcp.mjs finds it.
+ *
+ * It starts nothing itself. A prompt is queued for the page of the project; that page (the chat) takes it and runs it as
+ * any message of the person's, in the conversation open there (App.tsx `useClaudeBridge`), and says how the turn goes.
+ * So the person sees, steers and stops it in the chat; the door only keeps the account of the turns for who asked.
+ *
+ * Routes (all need `Authorization: Bearer <token>`):
+ *   POST /prompt  { project, text, agent? }  → 202 { turnId }
+ *   GET  /status[?turnId=]                   → one turn, or the turns so far
+ *   GET  /result?turnId=[&wait=seconds]      → the turn, waiting up to `wait` for it to end
+ *   POST /cancel  { turnId }                 → the turn, stopped
+ */
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { join } from 'node:path';
+
+/** The file the door's address is kept in, in the app's data folder. */
+export const BRIDGE_FILE = 'claude-bridge.json';
+/** The longest reply kept for `result`: the rest stays in the chat. */
+export const RESULT_MAX = 2000;
+/** The agent a prompt goes to when it names none. */
+export const DEFAULT_AGENT = 'antigravity';
+/** How long a prompt waits for the chat of its project to take it. */
+export const TAKE_MS = 30_000;
+/** The longest `wait` of a result. */
+export const WAIT_MAX_S = 600;
+const BODY_MAX = 64 * 1024;
+const TEXT_MAX = 20_000;
+const KEPT_TURNS = 50;
+
+/** @typedef {'queued' | 'running' | 'done' | 'error' | 'cancelled'} TurnState */
+/**
+ * @typedef {{ id: string, projectId: string, project: string, agent: string, text: string, state: TurnState,
+ *   result?: string, truncated?: boolean, error?: string, startedAt: number, endedAt?: number }} BridgeTurn
+ */
+
+const ENDED = new Set(['done', 'error', 'cancelled']);
+const isEnded = (/** @type {BridgeTurn} */ turn) => ENDED.has(turn.state);
+
+/** The door's address file in `dir`, or null (no door open, or a file that is not one). */
+export function readBridgeFile(dir) {
+  try {
+    const found = JSON.parse(readFileSync(join(dir, BRIDGE_FILE), 'utf8'));
+    return Number.isInteger(found?.port) && typeof found?.token === 'string' ? found : null;
+  } catch { return null; }
+}
+
+/** A reply cut to what `result` keeps. */
+export function clipResult(text, max = RESULT_MAX) {
+  const s = String(text ?? '').trim();
+  return s.length > max ? { text: `${s.slice(0, max - 1)}…`, truncated: true } : { text: s, truncated: false };
+}
+
+const sameToken = (/** @type {string} */ given, /** @type {string} */ token) => {
+  const a = Buffer.from(given);
+  const b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
+};
+
+const view = (/** @type {BridgeTurn} */ t) => ({
+  turnId: t.id, project: t.project, agent: t.agent, state: t.state, startedAt: t.startedAt,
+  ...(t.endedAt ? { endedAt: t.endedAt } : {}),
+  ...(t.result != null ? { result: t.result, truncated: t.truncated === true } : {}),
+  ...(t.error ? { error: t.error } : {}),
+});
+
+/**
+ * Opens the door.
+ * @param {{
+ *   dir: string,
+ *   projects: () => Promise<Array<{ id: string, name?: string, path?: string }>>,
+ *   open: (projectId: string) => void,
+ *   poke: (projectId: string) => void,
+ *   log?: (line: string) => void,
+ *   takeMs?: number,
+ * }} options `open`: brings the project's page up; `poke`: tells its pages there is something to take.
+ */
+export async function startClaudeBridge({ dir, projects, open, poke, log = () => {}, takeMs = TAKE_MS }) {
+  const token = randomBytes(24).toString('base64url');
+  /** @type {Map<string, BridgeTurn>} */
+  const turns = new Map();
+  /** @type {Map<string, Set<() => void>>} */
+  const waiting = new Map();
+  /** commands for a project's chat, until it takes them */
+  /** @type {Map<string, Array<{ type: 'prompt' | 'cancel', turnId: string, text?: string, agent?: string }>>} */
+  const pending = new Map();
+  const timers = new Map();
+
+  const settle = (/** @type {BridgeTurn} */ turn, /** @type {Partial<BridgeTurn>} */ patch) => {
+    if (isEnded(turn)) return;
+    Object.assign(turn, patch, { endedAt: Date.now() });
+    clearTimeout(timers.get(turn.id));
+    timers.delete(turn.id);
+    for (const wake of waiting.get(turn.id) ?? []) wake();
+    waiting.delete(turn.id);
+    /* only the latest few are kept: an old one is not asked for */
+    const done = [...turns.values()].filter(isEnded);
+    for (const old of done.slice(0, Math.max(0, done.length - KEPT_TURNS))) turns.delete(old.id);
+  };
+  const queue = (projectId, command) => {
+    pending.set(projectId, [...(pending.get(projectId) ?? []), command]);
+    poke(projectId);
+  };
+  const active = (projectId) => [...turns.values()].find((t) => t.projectId === projectId && !isEnded(t));
+
+  async function prompt(body) {
+    const text = typeof body?.text === 'string' ? body.text.trim() : '';
+    const named = typeof body?.project === 'string' ? body.project.trim() : '';
+    const agent = typeof body?.agent === 'string' && body.agent.trim() ? body.agent.trim() : DEFAULT_AGENT;
+    if (!named) return [400, { error: 'project is required' }];
+    if (!text) return [400, { error: 'text is required' }];
+    if (text.length > TEXT_MAX) return [400, { error: `text is longer than ${TEXT_MAX} characters` }];
+    const all = await projects();
+    const lower = named.toLowerCase();
+    const found = all.find((p) => p.id === named || p.path === named)
+      ?? all.find((p) => p.name?.toLowerCase() === lower)
+      ?? all.find((p) => p.path && p.path.split(/[\\/]/).pop()?.toLowerCase() === lower);
+    if (!found) return [404, { error: `no project "${named}" in OpenFilm`, projects: all.map((p) => p.name ?? p.id) }];
+    const busy = active(found.id);
+    if (busy) return [409, { error: `an agent is already working in "${found.name ?? found.id}"`, turnId: busy.id }];
+    /** @type {BridgeTurn} */
+    const turn = {
+      id: `claude-${randomBytes(6).toString('hex')}`, projectId: found.id, project: found.name ?? found.id, agent, text,
+      state: 'queued', startedAt: Date.now(),
+    };
+    turns.set(turn.id, turn);
+    queue(found.id, { type: 'prompt', turnId: turn.id, text, agent });
+    open(found.id);
+    timers.set(turn.id, setTimeout(() => {
+      if (turn.state !== 'queued') return;
+      pending.set(found.id, (pending.get(found.id) ?? []).filter((c) => c.turnId !== turn.id));
+      settle(turn, { state: 'error', error: 'the project\'s chat did not take the message (is its page open?)' });
+    }, takeMs));
+    return [202, { turnId: turn.id, project: turn.project, agent }];
+  }
+
+  const find = (id) => turns.get(String(id ?? ''));
+
+  async function route(req, url, body) {
+    if (req.method === 'POST' && url.pathname === '/prompt') return prompt(body);
+    if (req.method === 'POST' && url.pathname === '/cancel') {
+      const turn = find(body?.turnId);
+      if (!turn) return [404, { error: 'no such turn' }];
+      if (isEnded(turn)) return [200, view(turn)];
+      const mine = turn.state === 'queued';
+      if (mine) pending.set(turn.projectId, (pending.get(turn.projectId) ?? []).filter((c) => c.turnId !== turn.id));
+      else queue(turn.projectId, { type: 'cancel', turnId: turn.id });
+      settle(turn, { state: 'cancelled' });
+      return [200, view(turn)];
+    }
+    if (req.method === 'GET' && url.pathname === '/status') {
+      const id = url.searchParams.get('turnId');
+      if (!id) return [200, { turns: [...turns.values()].map(view) }];
+      const turn = find(id);
+      return turn ? [200, view(turn)] : [404, { error: 'no such turn' }];
+    }
+    if (req.method === 'GET' && url.pathname === '/result') {
+      const turn = find(url.searchParams.get('turnId'));
+      if (!turn) return [404, { error: 'no such turn' }];
+      const wait = Math.min(WAIT_MAX_S, Math.max(0, Number(url.searchParams.get('wait')) || 0));
+      if (!isEnded(turn) && wait) {
+        await new Promise((done) => {
+          const wake = () => { clearTimeout(timer); done(undefined); };
+          const timer = setTimeout(() => { waiting.get(turn.id)?.delete(wake); done(undefined); }, wait * 1000);
+          waiting.set(turn.id, (waiting.get(turn.id) ?? new Set()).add(wake));
+        });
+      }
+      return [200, view(turn)];
+    }
+    return [404, { error: 'not found' }];
+  }
+
+  const server = createServer((req, res) => {
+    const reply = (code, value) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)); };
+    const given = /^Bearer (.+)$/.exec(String(req.headers.authorization ?? ''))?.[1] ?? '';
+    if (!given || !sameToken(given, token)) { reply(401, { error: 'unauthorized' }); req.resume(); return; }
+    const chunks = [];
+    let size = 0;
+    req.on('data', (d) => { size += d.length; if (size <= BODY_MAX) chunks.push(d); });
+    req.on('end', () => {
+      if (size > BODY_MAX) { reply(413, { error: 'body too large' }); return; }
+      let body = null;
+      try { body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : null; } catch { reply(400, { error: 'body is not JSON' }); return; }
+      route(req, new URL(req.url ?? '/', 'http://127.0.0.1'), body).then(([code, value]) => reply(code, value), (error) => {
+        log(`claude bridge: ${error?.message ?? error}\n`);
+        reply(500, { error: String(error?.message ?? error) });
+      });
+    });
+  });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => resolve(undefined)); });
+  const { port } = /** @type {import('node:net').AddressInfo} */ (server.address());
+  const file = join(dir, BRIDGE_FILE);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, JSON.stringify({ port, token, pid: process.pid }), { mode: 0o600 });
+  chmodSync(file, 0o600);
+
+  return {
+    port,
+    token,
+    /** What a project's chat has to do (prompts, cancels), once. */
+    take(projectId) {
+      const commands = pending.get(projectId) ?? [];
+      pending.delete(projectId);
+      return commands.filter((c) => {
+        const turn = turns.get(c.turnId);
+        if (!turn) return false;
+        if (c.type === 'prompt' && turn.state === 'queued') { turn.state = 'running'; clearTimeout(timers.get(turn.id)); timers.delete(turn.id); }
+        return true;
+      });
+    },
+    /** How a turn goes, from the chat that runs it: `{ turnId, state: 'running' | 'done' | 'error' | 'cancelled', result?, error? }`. */
+    report(projectId, report) {
+      const turn = turns.get(String(report?.turnId ?? ''));
+      if (!turn || turn.projectId !== projectId || isEnded(turn)) return false;
+      if (report.state === 'running') { turn.state = 'running'; return true; }
+      if (report.state === 'done') {
+        const { text, truncated } = clipResult(report.result);
+        settle(turn, { state: 'done', result: text, truncated });
+      } else if (report.state === 'cancelled') settle(turn, { state: 'cancelled' });
+      else settle(turn, { state: 'error', error: String(report.error ?? 'the agent failed').slice(0, 500) });
+      return true;
+    },
+    /** Closes the door: the file goes, and the turns still open end as errors (their chat is going too). */
+    close() {
+      try {
+        if (existsSync(file) && readBridgeFile(dir)?.token === token) rmSync(file, { force: true });
+      } catch { /* left behind: the next start overwrites it */ }
+      for (const turn of turns.values()) settle(turn, { state: 'error', error: 'OpenFilm closed' });
+      server.close();
+      server.closeAllConnections?.();
+    },
+  };
+}

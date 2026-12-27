@@ -36,4 +36,6 @@ export interface ProjectVersion {
   undoable?: boolean;
   /** 'background': the agent started it by itself, a background task of its own having come back (no message) */
   origin?: 'background';
+  /** 'claude': the message came through Claude Code's door (src/claude-bridge.mjs), not from the composer */
+  via?: 'claude';
 }

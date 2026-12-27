@@ -142,6 +142,9 @@ export interface LocalAgentQuestion {
 /** An answer: the option picked, or the text written. */
 export type LocalAgentAnswer = { label: string } | { text: string };
 
+export type ClaudeCommand = { type: 'prompt'; turnId: string; text: string; agent: string } | { type: 'cancel'; turnId: string };
+export interface ClaudeReport { turnId: string; state: 'running' | 'done' | 'error' | 'cancelled'; result?: string; error?: string }
+
 export interface DesktopBridge {
   /** The shell's version, to spot an old shell when debugging. */
   version: string;
@@ -253,6 +256,12 @@ export interface DesktopBridge {
     answerQuestion?(key: string, requestId: string, answers: Record<string, LocalAgentAnswer> | null): Promise<{ ok: boolean }>;
     close(key: string): Promise<{ ok: true }>;
     onEvent(cb: (event: LocalAgentEvent) => void): () => void;
+  };
+  /** Claude Code's door (src/claude-bridge.mjs): the messages it gave this project's chat, and how each turn goes. Older shells lack it. */
+  claude?: {
+    take(): Promise<ClaudeCommand[]>;
+    report(report: ClaudeReport): Promise<{ ok: boolean }>;
+    onPoke(cb: () => void): () => void;
   };
   /** System notifications, the Dock badge, and coming back from a notification. */
   tasks?: {
