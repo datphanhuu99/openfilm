@@ -50,6 +50,8 @@ import { PROTOCOL, createLinks, linkFromArgv } from './deep-links.mjs';
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const mac = process.platform === 'darwin';
 const windows = process.platform === 'win32';
+/* Windows and Linux: a page behind another may stop drawing, so a tab's page is raised before it paints (not staged underneath) */
+const raiseFirst = windows || process.platform === 'linux';
 /** Windows' window buttons over the top bar: the board's color, and the text's */
 const overlayColours = (t) => ({ color: t === 'dark' ? '#111114' : '#e9e9eb', symbolColor: t === 'dark' ? '#ebebed' : '#161619', height: 32 });
 
@@ -278,17 +280,17 @@ function presentation() {
       const v = makeView(id);
       const url = pageAddress(id === HOME ? null : tabs?.get(id));
       // A covered Windows view can stop drawing. Load its document and let it paint after it is raised.
-      const ready = windows
+      const ready = raiseFirst
         ? preparePage(v.webContents, url, { waitForPaint: false })
         : stage(id, v, () => preparePage(v.webContents, url, frameOptions(id)));
       return { view: v, ready };
     },
-    resume: windows ? undefined : (id, v) => stage(id, v, () => paintPage(v.webContents, frameOptions(id))),
+    resume: raiseFirst ? undefined : (id, v) => stage(id, v, () => paintPage(v.webContents, frameOptions(id))),
     canKeep: v => !unresponsivePages.has(v) && !v.webContents.isDestroyed() && !v.webContents.isCrashed(),
     present(id, v) {
       if (!win) return;
       revealPage(win.contentView, v, views.values());
-      if (!windows) v.webContents.setBackgroundThrottling(true);
+      if (!raiseFirst) v.webContents.setBackgroundThrottling(true);
       tabs?.activate(id === HOME ? null : id);
       tellTabs();
       /* the pages now behind it are told: one waiting to be covered (its projects window opening another tab) is done */
@@ -738,6 +740,12 @@ async function start() {
   launch.dismiss();
 
   win.on('resize', layout);
+  /* Linux: 'resize' can fire before the window has its new size (maximize, snapping, the window manager's own
+     resizing), so the pages kept the old one; lay out again for those and once the size has settled */
+  if (process.platform === 'linux') {
+    const settle = () => { layout(); setTimeout(layout, 50); setTimeout(layout, 250); };
+    for (const e of ['resize', 'resized', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen', 'restore', 'show']) win.on(e, settle);
+  }
   /* the taskbar button a turn's notification set flashing (noticeTurn) stops once the window is in front */
   if (windows) win.on('focus', () => win?.flashFrame(false));
   win.on('resized', saveState);

@@ -48,14 +48,15 @@ const protocol = dirname(require.resolve('openfilm/package.json'));
 const asked = process.argv.find((a) => a.startsWith('--arch='))?.slice('--arch='.length);
 const arch = asked === 'x64' || asked === 'arm64' ? asked : process.arch === 'arm64' ? 'arm64' : 'x64';
 const win = process.argv.includes('--platform=win');
-const work = join(desktop, '.release', win ? `win-${arch}` : arch);
+const linux = process.argv.includes('--platform=linux');
+const work = join(desktop, '.release', win ? `win-${arch}` : linux ? `linux-${arch}` : arch);
 const stage = join(work, 'app');
 const out = join(work, 'out');
 /* the Developer ID ("Name (TEAMID)") and its team, from the environment (the release pipeline's secrets) */
 const IDENTITY = process.env.OPENFILM_SIGN_IDENTITY?.trim() || '';
 const TEAM_ID = process.env.APPLE_TEAM_ID?.trim() || '';
-const unsigned = process.argv.includes('--unsigned') || (!win && (!IDENTITY || !TEAM_ID));
-if (unsigned && !win && !process.argv.includes('--unsigned')) {
+const unsigned = linux || process.argv.includes('--unsigned') || (!win && (!IDENTITY || !TEAM_ID));
+if (unsigned && !win && !linux && !process.argv.includes('--unsigned')) {
   console.warn('OPENFILM_SIGN_IDENTITY and APPLE_TEAM_ID are not set: building an unsigned app (not notarized). Official builds are signed by the release pipeline.');
 }
 
@@ -97,7 +98,8 @@ writeFileSync(join(stage, 'package.json'), `${JSON.stringify({
   ...(preview ? { openfilmFlavor: 'preview' } : {}),
   version: pkg.version,
   description: pkg.description,
-  author: 'OpenFilm',
+  author: { name: 'OpenFilm', email: 'hello@openfilm.dev' },
+  homepage: 'https://openfilm.dev',
   license: 'UNLICENSED',
   private: true,
   type: 'module',
@@ -116,29 +118,29 @@ cpSync(productFile, join(stage, 'node_modules/openfilm/product.json'));
 /* 2b. ffmpeg and the headless browser, for the platform and chip built for */
 const runtime = join(work, 'runtime');
 const { ffmpegDownloadable, fetchFfmpeg } = await import(pathToFileURL(join(desktop, 'src/ffmpeg-runtime.mjs')).href);
-const platform = win ? 'win32' : 'darwin';
+const platform = win ? 'win32' : linux ? 'linux' : 'darwin';
 if (ffmpegDownloadable(platform, arch)) await fetchFfmpeg(join(runtime, 'ffmpeg'), { platform, arch, license: true });
 else console.warn(`No ffmpeg build for ${platform}-${arch}: this app downloads none either; people install their own.`);
 run(process.execPath, [join(stage, 'node_modules/playwright-core/cli.js'), 'install', 'chromium-headless-shell'], {
-  env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: join(runtime, 'ms-playwright'), PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: win ? 'win64' : arch === 'arm64' ? 'mac15-arm64' : 'mac15' },
+  env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: join(runtime, 'ms-playwright'), ...(linux ? {} : { PLAYWRIGHT_HOST_PLATFORM_OVERRIDE: win ? 'win64' : arch === 'arm64' ? 'mac15-arm64' : 'mac15' }) },
 });
 
 /* 3. the app */
 const builder = require('electron-builder');
 const electronVersion = require('electron/package.json').version;
-const env = unsigned || win ? { CSC_IDENTITY_AUTO_DISCOVERY: 'false' } : { APPLE_KEYCHAIN_PROFILE: NOTARY_PROFILE, APPLE_TEAM_ID: TEAM_ID };
+const env = unsigned || win || linux ? { CSC_IDENTITY_AUTO_DISCOVERY: 'false' } : { APPLE_KEYCHAIN_PROFILE: NOTARY_PROFILE, APPLE_TEAM_ID: TEAM_ID };
 Object.assign(process.env, env);
 await builder.build({
   projectDir: stage,
   publish: 'never',
-  ...(win ? { win: ['nsis'] } : { mac: ['dmg', 'zip'] }),
+  ...(win ? { win: ['nsis'] } : linux ? { linux: ['AppImage', 'deb'] } : { mac: ['dmg', 'zip'] }),
   [arch]: true,
   config: {
     afterPack: win ? (context) => windowsResources(context) : undefined,
     /* unsigned on a Mac: signed ad hoc, whole, before the .dmg and .zip are made. Electron's fuses are written into
        its framework after the linker signed it, and an Apple chip kills a program whose pages no longer match its
        signature ("Code Signature Invalid") the moment it starts */
-    afterSign: !win && unsigned ? (context) => adHocSign(context) : undefined,
+    afterSign: !win && !linux && unsigned ? (context) => adHocSign(context) : undefined,
     win: {
       icon: join(desktop, 'build/icon.ico'),
       /* resedit writes the icon and version (afterPack); rcedit would need wine on this Mac */
@@ -159,6 +161,12 @@ await builder.build({
       shortcutName: NAME,
       deleteAppDataOnUninstall: false,
       artifactName: `${NAME.replace(' ', '-')}-Setup-\${arch}.\${ext}`,
+    },
+    linux: {
+      icon: join(desktop, 'build/logo-1024.png'),
+      category: 'AudioVideo',
+      maintainer: 'OpenFilm <hello@openfilm.dev>',
+      artifactName: `${NAME.replace(' ', '-')}-${pkg.version}-\${arch}.\${ext}`,
     },
     appId: preview ? 'dev.openfilm.desktop.preview' : 'dev.openfilm.desktop',
     /* openfilm:// links: a page of openfilm.dev opens the app on what it names (src/deep-links.mjs) */
@@ -203,7 +211,7 @@ await builder.build({
   },
 });
 
-if (!unsigned && !win && FEED) {
+if (!unsigned && !win && !linux && FEED) {
   const app = join(out, arch === 'arm64' ? 'mac-arm64' : 'mac', `${NAME}.app`);
   run('/usr/bin/codesign', ['--verify', '--deep', '--strict', app]);
   run('/usr/bin/xcrun', ['stapler', 'validate', app]);
@@ -221,7 +229,7 @@ if (!unsigned && !win && FEED) {
   writeFileSync(feed, readFileSync(feed, 'utf8').replace(new RegExp(`(- url: ${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n\\s+sha512: )\\S+(\\n\\s+size: )\\d+`), `$1${sha512}$2${bytes.length}`));
   if (!readFileSync(feed, 'utf8').includes(sha512)) throw new Error('the feed does not list the signed .dmg');
 }
-console.log(`\n${readdirSync(out).filter((f) => /\.(dmg|zip|exe|yml)$/.test(f)).map((f) => join(out, f)).join('\n')}`);
+console.log(`\n${readdirSync(out).filter((f) => /\.(dmg|zip|exe|yml|AppImage|deb)$/.test(f)).map((f) => join(out, f)).join('\n')}`);
 console.log(`feed: ${FEED ?? 'none (a build of this source: it never looks for updates)'}`);
 if (FEED && !existsSync(join(out, win ? 'latest.yml' : 'latest-mac.yml'))) process.exitCode = 1;
 
