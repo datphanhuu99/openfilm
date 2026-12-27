@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BRIDGE_FILE, RESULT_MAX, clipResult, readBridgeFile, startClaudeBridge } from './claude-bridge.mjs';
-import { NOT_RUNNING, callTool, findBridge, handleMessage } from '../scripts/claude-mcp.mjs';
+import { BRIDGE_FILE, RESULT_MAX, clipResult, openClaudeBridge, readBridgeFile, startClaudeBridge } from './claude-bridge.mjs';
+import { NOT_RUNNING, callTool, findBridge, handleLine, handleMessage } from '../scripts/claude-mcp.mjs';
 
 const PROJECTS = [{ id: 'p1', name: 'p2psender', path: '/home/x/Videos/OpenFilm/p2psender-intro' }, { id: 'p2', name: 'Other', path: '/home/x/Other' }];
 
@@ -108,6 +108,7 @@ test('a turn cancelled while it runs is stopped in the chat and ends as cancelle
     bridge.take('p1');
     const cancelled = await api('/cancel', { method: 'POST', body: { turnId } });
     assert.equal(cancelled.body.state, 'cancelled');
+    assert.equal(cancelled.body.reason, 'claude');
     assert.deepEqual(bridge.take('p1'), [{ type: 'cancel', turnId }]);
     /* what the chat says afterwards changes nothing */
     assert.equal(bridge.report('p1', { turnId, state: 'done', result: 'late' }), false);
@@ -201,5 +202,88 @@ test('the MCP tools reach the door', async () => {
     const list = await handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
     assert.deepEqual(list.result.tools.map((t) => t.name), ['film_prompt', 'film_status', 'film_result', 'film_cancel']);
     assert.equal(await handleMessage({ jsonrpc: '2.0', method: 'notifications/initialized' }), null);
+  } finally { bridge.close(); }
+});
+
+async function running(api, bridge, project = 'p1') {
+  const { body: { turnId } } = await api('/prompt', { method: 'POST', body: { project, text: 'x' } });
+  bridge.take(project);
+  return turnId;
+}
+
+test('a turn the person stopped in the app says so, with what the agent had said', async () => {
+  const { bridge, api } = await door();
+  try {
+    const turnId = await running(api, bridge);
+    bridge.report('p1', { turnId, state: 'cancelled', partial: `${'a'.repeat(900)}END` });
+    const r = (await api(`/result?turnId=${turnId}`)).body;
+    assert.deepEqual([r.state, r.reason], ['cancelled', 'user_stopped']);
+    assert.equal(r.partial.length, 500);
+    assert.ok(r.partial.endsWith('END'));
+  } finally { bridge.close(); }
+});
+
+test('a turn the person wrote over says so, with what they wrote', async () => {
+  const { bridge, api } = await door();
+  try {
+    const turnId = await running(api, bridge);
+    bridge.report('p1', { turnId, state: 'cancelled', reason: 'user_steered', steeredBy: 'no, make it blue', partial: 'working' });
+    const r = (await api(`/status?turnId=${turnId}`)).body;
+    assert.deepEqual([r.state, r.reason, r.steeredBy, r.partial], ['cancelled', 'user_steered', 'no, make it blue', 'working']);
+  } finally { bridge.close(); }
+});
+
+test('the list of turns has no replies in it', async () => {
+  const { bridge, api } = await door();
+  try {
+    const turnId = await running(api, bridge);
+    bridge.report('p1', { turnId, state: 'done', result: 'a long reply' });
+    const { turns } = (await api('/status')).body;
+    assert.deepEqual(turns, [{ turnId, project: 'p2psender', state: 'done' }]);
+  } finally { bridge.close(); }
+});
+
+test('a cancel for a turn whose page is closed does not say it was cancelled', async () => {
+  const { bridge, api } = await door({ poke: () => false });
+  try {
+    const turnId = await running(api, bridge);
+    const r = (await api('/cancel', { method: 'POST', body: { turnId } })).body;
+    assert.equal(r.state, 'error');
+    assert.equal(r.reason, 'chat_closed');
+    assert.deepEqual(bridge.take('p1'), []);
+  } finally { bridge.close(); }
+});
+
+test('the app quitting before the door has opened leaves no file behind', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'openfilm-bridge-'));
+  const early = openClaudeBridge({ dir, projects: async () => PROJECTS, open() {}, poke() {} });
+  early.close();
+  await early.ready;
+  assert.equal(existsSync(join(dir, BRIDGE_FILE)), false);
+  const late = openClaudeBridge({ dir, projects: async () => PROJECTS, open() {}, poke() {} });
+  await late.ready;
+  assert.ok(existsSync(join(dir, BRIDGE_FILE)));
+  late.close();
+  assert.equal(existsSync(join(dir, BRIDGE_FILE)), false);
+});
+
+test('the MCP server answers what it cannot read, in English', async () => {
+  assert.match(NOT_RUNNING, /^[\x20-\x7e]+$/);
+  assert.equal((await handleLine('{not json')).error.code, -32700);
+  assert.equal((await handleLine('[{"jsonrpc":"2.0","id":1,"method":"ping"}]')).error.code, -32600);
+  assert.equal((await handleLine('"text"')).error.code, -32600);
+  assert.deepEqual((await handleLine('{"jsonrpc":"2.0","id":2,"method":"ping"}')).result, {});
+});
+
+test('the agent a prompt names is made one of the app\'s, or refused when it is none', async () => {
+  const used = [];
+  const { bridge, api } = await door({ useAgent: (id) => { used.push(id); return id === 'nobody' ? 'unknown agent "nobody"' : null; } });
+  try {
+    assert.equal((await api('/prompt', { method: 'POST', body: { project: 'p1', text: 'hi' } })).status, 202);
+    assert.deepEqual(used, ['antigravity']);
+    const refused = await api('/prompt', { method: 'POST', body: { project: 'p2', text: 'hi', agent: 'nobody' } });
+    assert.equal(refused.status, 400);
+    assert.match(refused.body.error, /unknown agent/);
+    assert.deepEqual(bridge.take('p2'), []);
   } finally { bridge.close(); }
 });

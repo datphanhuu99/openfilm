@@ -9,7 +9,7 @@
  *
  * Routes (all need `Authorization: Bearer <token>`):
  *   POST /prompt  { project, text, agent? }  → 202 { turnId }
- *   GET  /status[?turnId=]                   → one turn, or the turns so far
+ *   GET  /status[?turnId=]                   → one turn, or the turns so far (without their replies)
  *   GET  /result?turnId=[&wait=seconds]      → the turn, waiting up to `wait` for it to end
  *   POST /cancel  { turnId }                 → the turn, stopped
  */
@@ -35,7 +35,7 @@ const KEPT_TURNS = 50;
 /** @typedef {'queued' | 'running' | 'done' | 'error' | 'cancelled'} TurnState */
 /**
  * @typedef {{ id: string, projectId: string, project: string, agent: string, text: string, state: TurnState,
- *   result?: string, truncated?: boolean, error?: string, startedAt: number, endedAt?: number }} BridgeTurn
+ *   result?: string, truncated?: boolean, error?: string, reason?: string, steeredBy?: string, partial?: string, startedAt: number, endedAt?: number }} BridgeTurn
  */
 
 const ENDED = new Set(['done', 'error', 'cancelled']);
@@ -61,11 +61,24 @@ const sameToken = (/** @type {string} */ given, /** @type {string} */ token) => 
   return a.length === b.length && timingSafeEqual(a, b);
 };
 
+/** How a turn ended when it did not finish: `reason` says who stopped it. */
+export const REASONS = ['claude', 'user_stopped', 'user_steered', 'chat_closed'];
+/** The longest `partial` (what the agent had said when it was stopped) and `steeredBy` kept. */
+export const PARTIAL_MAX = 500;
+const tail = (text, max = PARTIAL_MAX) => { const s = String(text ?? '').trim(); return s.length > max ? `…${s.slice(s.length - max + 1)}` : s; };
+
+const brief = (/** @type {BridgeTurn} */ t) => ({
+  turnId: t.id, project: t.project, state: t.state, ...(t.reason ? { reason: t.reason } : {}),
+});
+
 const view = (/** @type {BridgeTurn} */ t) => ({
   turnId: t.id, project: t.project, agent: t.agent, state: t.state, startedAt: t.startedAt,
   ...(t.endedAt ? { endedAt: t.endedAt } : {}),
   ...(t.result != null ? { result: t.result, truncated: t.truncated === true } : {}),
   ...(t.error ? { error: t.error } : {}),
+  ...(t.reason ? { reason: t.reason } : {}),
+  ...(t.steeredBy ? { steeredBy: t.steeredBy } : {}),
+  ...(t.partial ? { partial: t.partial } : {}),
 });
 
 /**
@@ -74,12 +87,13 @@ const view = (/** @type {BridgeTurn} */ t) => ({
  *   dir: string,
  *   projects: () => Promise<Array<{ id: string, name?: string, path?: string }>>,
  *   open: (projectId: string) => void,
- *   poke: (projectId: string) => void,
+ *   useAgent?: (agent: string) => string | null,
+ *   poke: (projectId: string) => boolean | void,
  *   log?: (line: string) => void,
  *   takeMs?: number,
- * }} options `open`: brings the project's page up; `poke`: tells its pages there is something to take.
+ * }} options `open`: brings the project's page up; `poke`: tells its pages there is something to take (false: it has none open).
  */
-export async function startClaudeBridge({ dir, projects, open, poke, log = () => {}, takeMs = TAKE_MS }) {
+export async function startClaudeBridge({ dir, projects, open, poke, useAgent = () => null, log = () => {}, takeMs = TAKE_MS }) {
   const token = randomBytes(24).toString('base64url');
   /** @type {Map<string, BridgeTurn>} */
   const turns = new Map();
@@ -103,7 +117,7 @@ export async function startClaudeBridge({ dir, projects, open, poke, log = () =>
   };
   const queue = (projectId, command) => {
     pending.set(projectId, [...(pending.get(projectId) ?? []), command]);
-    poke(projectId);
+    return poke(projectId) !== false;
   };
   const active = (projectId) => [...turns.values()].find((t) => t.projectId === projectId && !isEnded(t));
 
@@ -120,6 +134,9 @@ export async function startClaudeBridge({ dir, projects, open, poke, log = () =>
       ?? all.find((p) => p.name?.toLowerCase() === lower)
       ?? all.find((p) => p.path && p.path.split(/[\\/]/).pop()?.toLowerCase() === lower);
     if (!found) return [404, { error: `no project "${named}" in OpenFilm`, projects: all.map((p) => p.name ?? p.id) }];
+    /* the agent is made one of the app's (switched on in its menu), so the conversation goes on with it and says nothing of it being gone */
+    const unusable = useAgent(agent);
+    if (unusable) return [400, { error: unusable }];
     const busy = active(found.id);
     if (busy) return [409, { error: `an agent is already working in "${found.name ?? found.id}"`, turnId: busy.id }];
     /** @type {BridgeTurn} */
@@ -148,13 +165,18 @@ export async function startClaudeBridge({ dir, projects, open, poke, log = () =>
       if (isEnded(turn)) return [200, view(turn)];
       const mine = turn.state === 'queued';
       if (mine) pending.set(turn.projectId, (pending.get(turn.projectId) ?? []).filter((c) => c.turnId !== turn.id));
-      else queue(turn.projectId, { type: 'cancel', turnId: turn.id });
-      settle(turn, { state: 'cancelled' });
+      else if (!queue(turn.projectId, { type: 'cancel', turnId: turn.id })) {
+        /* its page is closed: whether the agent stopped cannot be said, and "cancelled" would say it */
+        pending.set(turn.projectId, (pending.get(turn.projectId) ?? []).filter((c) => c.turnId !== turn.id));
+        settle(turn, { state: 'error', reason: 'chat_closed', error: 'the project\'s chat is closed, so the turn could not be stopped from here' });
+        return [200, view(turn)];
+      }
+      settle(turn, { state: 'cancelled', reason: 'claude' });
       return [200, view(turn)];
     }
     if (req.method === 'GET' && url.pathname === '/status') {
       const id = url.searchParams.get('turnId');
-      if (!id) return [200, { turns: [...turns.values()].map(view) }];
+      if (!id) return [200, { turns: [...turns.values()].map(brief) }];
       const turn = find(id);
       return turn ? [200, view(turn)] : [404, { error: 'no such turn' }];
     }
@@ -220,7 +242,14 @@ export async function startClaudeBridge({ dir, projects, open, poke, log = () =>
       if (report.state === 'done') {
         const { text, truncated } = clipResult(report.result);
         settle(turn, { state: 'done', result: text, truncated });
-      } else if (report.state === 'cancelled') settle(turn, { state: 'cancelled' });
+      } else if (report.state === 'cancelled') {
+        const reason = report.reason === 'user_steered' ? 'user_steered' : 'user_stopped';
+        settle(turn, {
+          state: 'cancelled', reason,
+          ...(reason === 'user_steered' && report.steeredBy ? { steeredBy: tail(report.steeredBy) } : {}),
+          ...(report.partial ? { partial: tail(report.partial) } : {}),
+        });
+      }
       else settle(turn, { state: 'error', error: String(report.error ?? 'the agent failed').slice(0, 500) });
       return true;
     },
@@ -233,5 +262,26 @@ export async function startClaudeBridge({ dir, projects, open, poke, log = () =>
       server.close();
       server.closeAllConnections?.();
     },
+  };
+}
+
+/**
+ * `startClaudeBridge`, which can be closed before it has finished opening (the app quitting at once): the file is
+ * not left behind. `ready` settles when it is open (or has failed).
+ */
+export function openClaudeBridge(options) {
+  let closed = false;
+  /** @type {Awaited<ReturnType<typeof startClaudeBridge>> | null} */
+  let door = null;
+  const ready = startClaudeBridge(options).then((opened) => {
+    door = opened;
+    if (closed) opened.close();
+    return opened;
+  });
+  return {
+    ready,
+    take: (projectId) => door?.take(projectId) ?? [],
+    report: (projectId, report) => door?.report(projectId, report) ?? false,
+    close() { closed = true; door?.close(); },
   };
 }

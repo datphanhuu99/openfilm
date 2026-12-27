@@ -15,7 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { BRIDGE_FILE, readBridgeFile } from '../src/claude-bridge.mjs';
 
-export const NOT_RUNNING = 'OpenFilm desktop is not running: open OpenFilm desktop first (mở OpenFilm desktop trước).';
+export const NOT_RUNNING = 'OpenFilm desktop is not running: open it first.';
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; } };
 
@@ -111,11 +111,20 @@ export async function handleMessage(message, options) {
   return { jsonrpc: '2.0', id, error: { code: -32601, message: `no method ${method}` } };
 }
 
+/** One line of input → the line to answer with, or null: unreadable JSON is -32700, a batch -32600 (not supported). */
+export async function handleLine(line, options) {
+  let message;
+  try { message = JSON.parse(line); } catch { return { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }; }
+  if (Array.isArray(message) || message === null || typeof message !== 'object') {
+    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request: batches are not supported' } };
+  }
+  return handleMessage(message, options);
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const lines = createInterface({ input: process.stdin });
   lines.on('line', (line) => {
-    let message;
-    try { message = JSON.parse(line); } catch { return; }
-    void handleMessage(message).then((answer) => { if (answer) process.stdout.write(`${JSON.stringify(answer)}\n`); });
+    if (!line.trim()) return;
+    void handleLine(line).then((answer) => { if (answer) process.stdout.write(`${JSON.stringify(answer)}\n`); });
   });
 }

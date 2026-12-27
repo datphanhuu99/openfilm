@@ -143,7 +143,7 @@ export interface LocalAgentQuestion {
 export type LocalAgentAnswer = { label: string } | { text: string };
 
 export type ClaudeCommand = { type: 'prompt'; turnId: string; text: string; agent: string } | { type: 'cancel'; turnId: string };
-export interface ClaudeReport { turnId: string; state: 'running' | 'done' | 'error' | 'cancelled'; result?: string; error?: string }
+export interface ClaudeReport { turnId: string; state: 'running' | 'done' | 'error' | 'cancelled'; result?: string; error?: string; reason?: 'user_stopped' | 'user_steered'; steeredBy?: string; partial?: string }
 
 export interface DesktopBridge {
   /** The shell's version, to spot an old shell when debugging. */

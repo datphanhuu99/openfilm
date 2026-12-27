@@ -818,6 +818,8 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     const previous = origin ? [] : runningLocalTurns(projectKey).filter((entry) => entry.id !== id);
     const stopped = previous.map((entry) => waitForRunningLocalTurn(entry.id));
     for (const entry of previous) {
+      /* a turn Claude Code gave, stopped by what the person writes now: Claude is told it was this, and what */
+      if (!via && [...claudeTurns.current.values()].includes(entry.id)) steeredBy.current.set(entry.id, instruction);
       if (resumeRequests.current.delete(entry.id)) renderResume();
       stopTurn(entry.id);
     }
@@ -1093,6 +1095,8 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
   /* Claude Code's door (src/claude-bridge.mjs): what it gave this project's chat is sent as the person's own message, in
      the conversation shown, and the door is told how the turn goes. Its id there is kept to stop the turn by it */
   const claudeTurns = React.useRef(new Map<string, string>());
+  /** a Claude turn stopped by a message the person wrote while it ran (by the turn's id): the words */
+  const steeredBy = React.useRef(new Map<string, string>());
   const claudeNow = React.useRef<(command: ClaudeCommand) => void>(() => {});
   claudeNow.current = (command) => {
     const door = desktopBridge()?.claude;
@@ -1114,7 +1118,12 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     }).then(() => {
       claudeTurns.current.delete(command.turnId);
       const kept = loadLocalAgentTurns(projectKey, conversation).find((entry) => entry.turn.id === id)?.turn;
-      if (kept?.status === 'cancelled') tell({ state: 'cancelled' });
+      const by = steeredBy.current.get(id);
+      steeredBy.current.delete(id);
+      if (kept?.status === 'cancelled') {
+        const partial = lastReply(localAgentTurn(id)?.items ?? []);
+        tell({ state: 'cancelled', reason: by ? 'user_steered' : 'user_stopped', ...(by ? { steeredBy: by } : {}), ...(partial ? { partial } : {}) });
+      }
       else if (kept?.status === 'error') tell({ state: 'error', error: kept.error ?? 'the agent failed' });
       else tell({ state: 'done', result: lastReply(localAgentTurn(id)?.items ?? []) });
     });
