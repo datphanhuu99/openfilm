@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { createRoster, readChoices } from './agent-roster.mjs';
-import { BRIDGE_FILE, RESULT_MAX, agentFrom, clipResult, openClaudeBridge, readBridgeFile, startClaudeBridge } from './claude-bridge.mjs';
+import { BRIDGE_FILE, RESULT_MAX, agentFrom, clipResult, openClaudeBridge, readBridgeFile, releaseFrom, startClaudeBridge } from './claude-bridge.mjs';
 import { NOT_RUNNING, callTool, findBridge, handleLine, handleMessage } from '../scripts/claude-mcp.mjs';
 
 const PROJECTS = [{ id: 'p1', name: 'p2psender', path: '/home/x/Videos/OpenFilm/p2psender-intro' }, { id: 'p2', name: 'Other', path: '/home/x/Other' }];
@@ -133,18 +133,135 @@ test('a cancel waits for the chat to say the agent stopped, then ends as cancell
 });
 
 test('a project given as an absolute folder not yet in the list is opened as one', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'of-fresh-'));
   const added = [];
   const { bridge, api } = await door({ addProject: async (path) => { added.push(path); return { id: 'p9', name: 'Fresh', path }; } });
   try {
-    const r = await api('/prompt', { method: 'POST', body: { project: '/home/x/Fresh', text: 'hi' } });
+    const r = await api('/prompt', { method: 'POST', body: { project: folder, text: 'hi' } });
     assert.equal(r.status, 202);
-    assert.deepEqual(added, ['/home/x/Fresh']);
+    assert.deepEqual(added, [realpathSync(folder)]);
     assert.equal(r.body.project, 'Fresh');
     const none = await api('/prompt', { method: 'POST', body: { project: 'nothing', text: 'hi' } });
     assert.equal(none.status, 404);
     assert.match(none.body.error, /absolute path/);
     assert.equal(added.length, 1, 'a name is not opened');
   } finally { bridge.close(); }
+});
+
+test('a folder that is missing or is a file is refused, and nothing is created', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'of-miss-'));
+  const missing = join(base, 'nope');
+  const file = join(base, 'f.txt');
+  writeFileSync(file, 'x');
+  const added = [];
+  const { bridge, api } = await door({ addProject: async (path) => { added.push(path); mkdirSync(path, { recursive: true }); return { id: 'p9', name: 'X', path }; } });
+  try {
+    const m = await api('/prompt', { method: 'POST', body: { project: missing, text: 'hi' } });
+    assert.equal(m.status, 400);
+    assert.equal(existsSync(missing), false);
+    const f = await api('/prompt', { method: 'POST', body: { project: file, text: 'hi' } });
+    assert.equal(f.status, 400);
+    assert.match(f.body.error, /not a folder/);
+    assert.deepEqual(added, []);
+  } finally { bridge.close(); }
+});
+
+test('a prompt that is refused (busy, unknown agent) does not open the folder', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'of-refuse-'));
+  const added = [];
+  const { bridge, api } = await door({
+    useAgent: (id) => (id === 'nobody' ? 'unknown agent "nobody"' : null),
+    addProject: async (path) => { added.push(path); return { id: 'p9', name: 'X', path }; },
+  });
+  try {
+    const r = await api('/prompt', { method: 'POST', body: { project: folder, text: 'hi', agent: 'nobody' } });
+    assert.equal(r.status, 400);
+    assert.deepEqual(added, []);
+  } finally { bridge.close(); }
+});
+
+test('a folder with a trailing slash, .. or a symlink finds the same project', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'of-norm-'));
+  const real = join(base, 'proj');
+  mkdirSync(real);
+  mkdirSync(join(base, 'other'));
+  symlinkSync(real, join(base, 'link'));
+  const rp = realpathSync(real);
+  const added = [];
+  const { bridge, api } = await door({
+    projects: async () => [{ id: 'q1', name: 'proj', path: rp }],
+    addProject: async (path) => { added.push(path); return null; },
+  });
+  try {
+    for (const form of [`${real}/`, join(base, 'other', '..', 'proj'), join(base, 'link')]) {
+      const r = await api('/prompt', { method: 'POST', body: { project: form, text: 'hi' } });
+      assert.equal(r.status, 202, form);
+      assert.equal(r.body.project, 'proj');
+      bridge.take('q1');
+      bridge.report('q1', { turnId: r.body.turnId, state: 'done', result: 'ok' });
+    }
+    assert.deepEqual(added, []);
+  } finally { bridge.close(); }
+});
+
+test('the agent lent for a turn is given back when the turn ends', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-lend2-'));
+  const r = createRoster({
+    dataDir: dir, localAgents: async () => [], openSignIn: async () => ({ ok: true }), closeSessions() {},
+    seal: (t) => Buffer.from(t), unseal: (d) => d.toString(), onChange() {},
+  });
+  r.setShown('kimi', false);
+  const before = readFileSync(join(dir, 'agents.json'), 'utf8');
+  const { bridge, api } = await door({ useAgent: agentFrom(r), releaseAgent: releaseFrom(r) });
+  try {
+    const { body: { turnId } } = await api('/prompt', { method: 'POST', body: { project: 'p1', text: 'x', agent: 'kimi' } });
+    assert.equal(r.list().find((a) => a.id === 'kimi').shown, true);
+    bridge.take('p1');
+    bridge.report('p1', { turnId, state: 'done', result: 'ok' });
+    assert.equal(r.list().find((a) => a.id === 'kimi').shown, false, 'hidden again');
+    assert.equal(readFileSync(join(dir, 'agents.json'), 'utf8'), before);
+    /* the person turned it on meanwhile: it stays on */
+    const { body: { turnId: t2 } } = await api('/prompt', { method: 'POST', body: { project: 'p1', text: 'y', agent: 'kimi' } });
+    r.setShown('kimi', true);
+    bridge.take('p1');
+    bridge.report('p1', { turnId: t2, state: 'done', result: 'ok' });
+    assert.equal(r.list().find((a) => a.id === 'kimi').shown, true);
+  } finally { bridge.close(); }
+});
+
+test('an agent the person disconnected is refused, not lent', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-disc-'));
+  const r = createRoster({
+    dataDir: dir, localAgents: async () => [], openSignIn: async () => ({ ok: true }), closeSessions() {},
+    seal: (t) => Buffer.from(t), unseal: (d) => d.toString(), onChange() {},
+  });
+  r.setShown('kimi', false);
+  r.disconnect('kimi');
+  assert.match(String(agentFrom(r)('kimi')), /disconnected/);
+  assert.equal(r.list().find((a) => a.id === 'kimi').shown, false);
+});
+
+test('a cancel the chat never confirms leaves the project "maybe running" until the chat reports or the time passes', async () => {
+  const { bridge, api } = await door({ cancelMs: 40, maybeMs: 300 });
+  try {
+    const turnId = await running(api, bridge);
+    const c = await api('/cancel', { method: 'POST', body: { turnId } });
+    assert.deepEqual([c.body.state, c.body.reason], ['cancelled', 'claude']);
+    const again = await api('/prompt', { method: 'POST', body: { project: 'p1', text: 'next' } });
+    assert.equal(again.status, 409);
+    assert.match(again.body.error, /may still be working/);
+    /* the chat finally says it stopped: free */
+    bridge.report('p1', { turnId, state: 'cancelled' });
+    assert.equal((await api('/prompt', { method: 'POST', body: { project: 'p1', text: 'next' } })).status, 202);
+  } finally { bridge.close(); }
+  const second = await door({ cancelMs: 40, maybeMs: 150 });
+  try {
+    const turnId = await running(second.api, second.bridge);
+    await second.api('/cancel', { method: 'POST', body: { turnId } });
+    assert.equal((await second.api('/prompt', { method: 'POST', body: { project: 'p1', text: 'n' } })).status, 409);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal((await second.api('/prompt', { method: 'POST', body: { project: 'p1', text: 'n' } })).status, 202, 'time passed');
+  } finally { second.bridge.close(); }
 });
 
 test('a turn cancelled before its chat took it is never sent', async () => {

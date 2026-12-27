@@ -11,6 +11,7 @@
  */
 import { BaseWindow, Menu, Notification, WebContentsView, app, clipboard, dialog, ipcMain, nativeTheme, safeStorage, screen, shell } from 'electron';
 import { appendFileSync, existsSync, mkdirSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { problemLine, problemsFile, recentProblems, recordProblem } from 'openfilm/problems';
@@ -28,7 +29,7 @@ import { PAGE_FAILURE_WORDS } from './i18n/page-failure.mjs';
 import { applicationMenuTemplate } from './menu.mjs';
 import { registerLocalAgentIpc } from './local-agents-ipc.mjs';
 import { readPreferences, registerChatIpc } from './chat-ipc.mjs';
-import { agentFrom, openClaudeBridge } from './claude-bridge.mjs';
+import { agentFrom, openClaudeBridge, releaseFrom } from './claude-bridge.mjs';
 import { registerSkillsIpc } from './skills-ipc.mjs';
 import { createConnectors, registerConnectorsIpc } from './connectors.mjs';
 import { createRoster } from './agent-roster.mjs';
@@ -819,10 +820,14 @@ async function start() {
     projects: async () => { const { projects } = await studioApi('/api/projects'); return projects.filter((p) => !projectGone(projects, p.id)); },
     open: (projectId) => newTab(projectId),
     useAgent: (id) => agentFrom(roster)(id),
+    releaseAgent: (id) => releaseFrom(roster)(id),
     addProject: async (path) => {
       await studioApi('/api/open', 'POST', { path, fallback: 0 });
       const { projects } = await studioApi('/api/projects');
-      return projects.find((p) => p.path === path && !projectGone(projects, p.id)) ?? null;
+      const real = async (p) => { try { return await realpath(p); } catch { return p; } };
+      const want = await real(path);
+      for (const p of projects) { if (p.path && !projectGone(projects, p.id) && await real(p.path) === want) return p; }
+      return null;
     },
     poke: (projectId) => {
       let told = false;

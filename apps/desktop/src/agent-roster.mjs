@@ -574,12 +574,19 @@ export function createRoster(deps) {
       return report;
     },
 
-    /** Switches an agent on for this run only (a turn from Claude Code's door): the person's choices (agents.json) are not touched. */
+    /** Switches an agent on for this run only (a turn from Claude Code's door): the person's choices (agents.json) are not touched. False: the person disconnected it, so it is not lent. */
     lend(id) {
-      if (!isAgentId(id) || lent.has(id) || choices.shown[id]) return;
+      if (!isAgentId(id) || choices.disconnected.includes(id)) return false;
+      if (lent.has(id) || choices.shown[id]) return true;
       lent.add(id);
       changed();
       if (enabled(id) && deps.localAgent) void lookAgain(id, () => enabled(id));
+      return true;
+    },
+
+    /** Gives back what `lend` lent: the agent is as the person's choices say again (no-op if they switched it on themselves meanwhile). */
+    unlend(id) {
+      if (lent.delete(id)) changed();
     },
 
     setShown(id, shown) {

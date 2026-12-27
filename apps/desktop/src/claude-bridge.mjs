@@ -15,6 +15,7 @@
  */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { realpath, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { isAbsolute, join } from 'node:path';
 
@@ -28,6 +29,8 @@ export const DEFAULT_AGENT = 'antigravity';
 export const TAKE_MS = 30_000;
 /** How long a cancel waits for the chat to say the agent has stopped. */
 export const CANCEL_MS = 5000;
+/** How long after a cancel the chat never confirmed, the project may still be running (the next prompt there waits). */
+export const MAYBE_RUNNING_MS = 30_000;
 /** The longest `wait` of a result. */
 export const WAIT_MAX_S = 600;
 const BODY_MAX = 64 * 1024;
@@ -90,14 +93,16 @@ const view = (/** @type {BridgeTurn} */ t) => ({
  *   projects: () => Promise<Array<{ id: string, name?: string, path?: string }>>,
  *   open: (projectId: string) => void,
  *   useAgent?: (agent: string) => string | null,
+ *   releaseAgent?: (agent: string) => void,
  *   poke: (projectId: string) => boolean | void,
  *   log?: (line: string) => void,
  *   takeMs?: number,
  *   cancelMs?: number,
+ *   maybeMs?: number,
  *   addProject?: (path: string) => Promise<{ id: string, name?: string, path?: string } | null>,
  * }} options `open`: brings the project's page up; `poke`: tells its pages there is something to take (false: it has none open).
  */
-export async function startClaudeBridge({ dir, projects, open, poke, useAgent = () => null, log = () => {}, takeMs = TAKE_MS, cancelMs = CANCEL_MS, addProject }) {
+export async function startClaudeBridge({ dir, projects, open, poke, useAgent = () => null, releaseAgent = () => {}, log = () => {}, takeMs = TAKE_MS, cancelMs = CANCEL_MS, maybeMs = MAYBE_RUNNING_MS, addProject }) {
   const token = randomBytes(24).toString('base64url');
   /** @type {Map<string, BridgeTurn>} */
   const turns = new Map();
@@ -107,12 +112,26 @@ export async function startClaudeBridge({ dir, projects, open, poke, useAgent = 
   /** @type {Map<string, Array<{ type: 'prompt' | 'cancel', turnId: string, text?: string, agent?: string }>>} */
   const pending = new Map();
   const timers = new Map();
+  /** agents lent per turn's run: given back when the last turn using one ends */
+  /** @type {Map<string, number>} */
+  const lentCount = new Map();
+  /** projects whose cancelled turn the chat never confirmed: `{ turnId, until }` */
+  /** @type {Map<string, { turnId: string, until: number }>} */
+  const maybeRunning = new Map();
+  const lend = (agent) => { const unusable = useAgent(agent); if (!unusable) lentCount.set(agent, (lentCount.get(agent) ?? 0) + 1); return unusable; };
+  const giveBack = (agent) => {
+    const n = (lentCount.get(agent) ?? 0) - 1;
+    if (n > 0) { lentCount.set(agent, n); return; }
+    lentCount.delete(agent);
+    if (n === 0) releaseAgent(agent);
+  };
 
   const settle = (/** @type {BridgeTurn} */ turn, /** @type {Partial<BridgeTurn>} */ patch) => {
     if (isEnded(turn)) return;
     Object.assign(turn, patch, { endedAt: Date.now() });
     clearTimeout(timers.get(turn.id));
     timers.delete(turn.id);
+    giveBack(turn.agent);
     for (const wake of waiting.get(turn.id) ?? []) wake();
     waiting.delete(turn.id);
     /* only the latest few are kept: an old one is not asked for */
@@ -134,21 +153,38 @@ export async function startClaudeBridge({ dir, projects, open, poke, useAgent = 
     if (text.length > TEXT_MAX) return [400, { error: `text is longer than ${TEXT_MAX} characters` }];
     const all = await projects();
     const lower = named.toLowerCase();
-    let found = all.find((p) => p.id === named || p.path === named)
-      ?? all.find((p) => p.name?.toLowerCase() === lower)
-      ?? all.find((p) => p.path && p.path.split(/[\\/]/).pop()?.toLowerCase() === lower);
-    /* a folder not yet a project: opened as one, as File › Open Project does */
-    if (!found && addProject && isAbsolute(named)) {
-      try { found = await addProject(named); } catch (error) { return [400, { error: `"${named}" could not be opened as a project: ${error?.message ?? error}` }]; }
+    const real = async (p) => { try { return await realpath(p); } catch { return p; } };
+    let folder = null;
+    let found;
+    if (isAbsolute(named)) {
+      /* only a folder that already exists: never one made here */
+      try {
+        if (!(await stat(named)).isDirectory()) return [400, { error: `"${named}" is not a folder` }];
+        folder = await real(named);
+      } catch { return [400, { error: `"${named}" is not an existing folder (OpenFilm does not create one)` }]; }
+      found = all.find((p) => p.id === named || p.path === named);
+      for (const p of all) { if (!found && p.path && await real(p.path) === folder) found = p; }
+    } else {
+      found = all.find((p) => p.id === named || p.path === named)
+        ?? all.find((p) => p.name?.toLowerCase() === lower)
+        ?? all.find((p) => p.path && p.path.split(/[\\/]/).pop()?.toLowerCase() === lower);
     }
-    if (!found) {
-      return [404, { error: `no project "${named}" in OpenFilm (give its name, or the absolute path of a folder to open it as a project)`, projects: all.map((p) => p.name ?? p.id) }];
+    if (!found && !(addProject && folder)) {
+      return [404, { error: `no project "${named}" in OpenFilm (give its name, or the absolute path of an existing folder to open it as a project)`, projects: all.map((p) => p.name ?? p.id) }];
     }
-    /* the agent is made one of the app's (switched on in its menu), so the conversation goes on with it and says nothing of it being gone */
-    const unusable = useAgent(agent);
+    if (found) {
+      const busy = active(found.id);
+      if (busy) return [409, { error: `an agent is already working in "${found.name ?? found.id}"`, turnId: busy.id }];
+      const maybe = maybeRunning.get(found.id);
+      if (maybe && Date.now() < maybe.until) return [409, { error: `an agent may still be working in "${found.name ?? found.id}": the chat has not said the cancelled turn stopped`, turnId: maybe.turnId }];
+    }
+    /* the agent is made one of the app's (on for this turn), so the conversation goes on with it and says nothing of it being gone */
+    const unusable = lend(agent);
     if (unusable) return [400, { error: unusable }];
-    const busy = active(found.id);
-    if (busy) return [409, { error: `an agent is already working in "${found.name ?? found.id}"`, turnId: busy.id }];
+    if (!found) {
+      try { found = await addProject(folder); } catch (error) { giveBack(agent); return [400, { error: `"${named}" could not be opened as a project: ${error?.message ?? error}` }]; }
+      if (!found) { giveBack(agent); return [404, { error: `"${named}" could not be opened as a project` }]; }
+    }
     /** @type {BridgeTurn} */
     const turn = {
       id: `claude-${randomBytes(6).toString('hex')}`, projectId: found.id, project: found.name ?? found.id, agent, text,
@@ -183,11 +219,13 @@ export async function startClaudeBridge({ dir, projects, open, poke, useAgent = 
       }
       /* not ended here: the chat says when the agent has stopped (report), so this and the chat agree; if it does not, ended anyway */
       turn.cancelling = true;
+      let confirmed = true;
       await new Promise((done) => {
         const wake = () => { clearTimeout(timer); done(undefined); };
-        const timer = setTimeout(() => { waiting.get(turn.id)?.delete(wake); done(undefined); }, cancelMs);
+        const timer = setTimeout(() => { confirmed = false; waiting.get(turn.id)?.delete(wake); done(undefined); }, cancelMs);
         waiting.set(turn.id, (waiting.get(turn.id) ?? new Set()).add(wake));
       });
+      if (!confirmed && !isEnded(turn)) maybeRunning.set(turn.projectId, { turnId: turn.id, until: Date.now() + maybeMs });
       settle(turn, { state: 'cancelled', reason: 'claude' });
       return [200, view(turn)];
     }
@@ -254,6 +292,7 @@ export async function startClaudeBridge({ dir, projects, open, poke, useAgent = 
     /** How a turn goes, from the chat that runs it: `{ turnId, state: 'running' | 'done' | 'error' | 'cancelled', result?, error? }`. */
     report(projectId, report) {
       const turn = turns.get(String(report?.turnId ?? ''));
+      if (turn && turn.projectId === projectId && maybeRunning.get(projectId)?.turnId === turn.id && ['done', 'error', 'cancelled'].includes(report?.state)) maybeRunning.delete(projectId);
       if (!turn || turn.projectId !== projectId || isEnded(turn)) return false;
       if (report.state === 'running') { turn.state = 'running'; return true; }
       if (report.state === 'done') {
@@ -290,9 +329,14 @@ export function agentFrom(roster) {
   return (id) => {
     if (!roster) return 'agents not ready yet';
     if (!roster.list().some((a) => a.id === id)) return `unknown agent "${id}"`;
-    roster.lend(id);
+    if (!roster.lend(id)) return `agent "${id}" is disconnected in OpenFilm (connect it in Settings)`;
     return null;
   };
+}
+
+/** `releaseAgent` for a roster: the agent lent for a turn goes back to the person's own choice. */
+export function releaseFrom(roster) {
+  return (id) => { roster?.unlend(id); };
 }
 
 /**
