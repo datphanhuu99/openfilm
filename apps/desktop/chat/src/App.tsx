@@ -112,6 +112,11 @@ function lastReply(items: TranscriptItem[]): string {
   return items.slice(start, end).map((item) => item.text ?? '').join('\n\n').trim();
 }
 
+/** All the text the agent has said in a turn so far (a stopped turn's `partial`, which the door cuts to its last words). */
+function saidSoFar(items: TranscriptItem[]): string {
+  return items.filter((item) => item.kind === 'text').map((item) => item.text ?? '').join('\n\n').trim();
+}
+
 const isActive = (turn: Turn | undefined) => turn?.status === 'generating' || turn?.status === 'failing' || turn?.status === 'canceling';
 const STOPPED = { status: 'cancelled', cancelReason: 'user' } as const;
 
@@ -367,7 +372,9 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
      takes the one picked last (lib/conversation-agent). A conversation from before they kept it: its last turn's agent */
   const shownSessionItem = sessions.find((s) => s.id === sessionId);
   const lastTurnAgent = asset?.sessionId === sessionId ? asset.localAgent?.id : undefined;
-  const usedAgent = [shownSessionItem?.agent, lastTurnAgent].find((id): id is LocalAgentId => Boolean(id) && isAgentId(id));
+  /* the agent a turn from Claude Code's door was sent to, per conversation, until the person picks another: the menu shows it while it works */
+  const [doorAgents, setDoorAgents] = React.useState<Record<string, LocalAgentId>>({});
+  const usedAgent = [doorAgents[sessionId], shownSessionItem?.agent, lastTurnAgent].find((id): id is LocalAgentId => Boolean(id) && isAgentId(id));
   const { agent, was: agentWas } = conversationAgent(usedAgent, la.roster, currentAgent(la));
   const agentPrefs = conversationPrefs(la.prefs, shownSessionItem?.agentPrefs);
   /** the agent or an option changed in the menu: kept on this conversation, once it has said something (a new one
@@ -1111,6 +1118,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
     const id = makeLocalAgentTurnId();
     const conversation = shownSession.current;
     claudeTurns.current.set(command.turnId, id);
+    if (isAgentId(command.agent)) setDoorAgents((all) => ({ ...all, [conversation]: command.agent as LocalAgentId }));
     tell({ state: 'running' });
     void sendMessage({
       id, sessionId: conversation, agent: command.agent as LocalAgentId, instruction: command.text,
@@ -1121,7 +1129,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
       const by = steeredBy.current.get(id);
       steeredBy.current.delete(id);
       if (kept?.status === 'cancelled') {
-        const partial = lastReply(localAgentTurn(id)?.items ?? []);
+        const partial = saidSoFar(localAgentTurn(id)?.items ?? []);
         tell({ state: 'cancelled', reason: by ? 'user_steered' : 'user_stopped', ...(by ? { steeredBy: by } : {}), ...(partial ? { partial } : {}) });
       }
       else if (kept?.status === 'error') tell({ state: 'error', error: kept.error ?? 'the agent failed' });
@@ -1349,7 +1357,7 @@ function ChatPane({ project, banners, selection, assetsOpen, assetsOverlay }: { 
           align="start"
           agent={agent}
           prefs={agentPrefs}
-          onPick={(id) => keepOnSession(() => ({ agent: id }))}
+          onPick={(id) => { setDoorAgents((all) => { const { [sessionId]: _, ...rest } = all; return rest; }); keepOnSession(() => ({ agent: id })); }}
           onPref={(id, configId, value) => keepOnSession((s) => ({ agentPrefs: { ...s.agentPrefs, [id]: { ...s.agentPrefs?.[id], [configId]: value } } }))}
         />
         <div className="min-w-0 flex-1" />

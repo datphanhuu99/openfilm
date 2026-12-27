@@ -28,7 +28,7 @@ import { PAGE_FAILURE_WORDS } from './i18n/page-failure.mjs';
 import { applicationMenuTemplate } from './menu.mjs';
 import { registerLocalAgentIpc } from './local-agents-ipc.mjs';
 import { readPreferences, registerChatIpc } from './chat-ipc.mjs';
-import { openClaudeBridge } from './claude-bridge.mjs';
+import { agentFrom, openClaudeBridge } from './claude-bridge.mjs';
 import { registerSkillsIpc } from './skills-ipc.mjs';
 import { createConnectors, registerConnectorsIpc } from './connectors.mjs';
 import { createRoster } from './agent-roster.mjs';
@@ -818,11 +818,11 @@ async function start() {
     dir: DATA,
     projects: async () => { const { projects } = await studioApi('/api/projects'); return projects.filter((p) => !projectGone(projects, p.id)); },
     open: (projectId) => newTab(projectId),
-    useAgent: (id) => {
-      const known = roster?.list().find((a) => a.id === id);
-      if (!known) return `unknown agent "${id}"`;
-      if (!known.shown) roster?.setShown(id, true);
-      return null;
+    useAgent: (id) => agentFrom(roster)(id),
+    addProject: async (path) => {
+      await studioApi('/api/open', 'POST', { path, fallback: 0 });
+      const { projects } = await studioApi('/api/projects');
+      return projects.find((p) => p.path === path && !projectGone(projects, p.id)) ?? null;
     },
     poke: (projectId) => {
       let told = false;

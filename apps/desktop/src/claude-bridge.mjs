@@ -16,7 +16,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 
 /** The file the door's address is kept in, in the app's data folder. */
 export const BRIDGE_FILE = 'claude-bridge.json';
@@ -26,6 +26,8 @@ export const RESULT_MAX = 2000;
 export const DEFAULT_AGENT = 'antigravity';
 /** How long a prompt waits for the chat of its project to take it. */
 export const TAKE_MS = 30_000;
+/** How long a cancel waits for the chat to say the agent has stopped. */
+export const CANCEL_MS = 5000;
 /** The longest `wait` of a result. */
 export const WAIT_MAX_S = 600;
 const BODY_MAX = 64 * 1024;
@@ -35,7 +37,7 @@ const KEPT_TURNS = 50;
 /** @typedef {'queued' | 'running' | 'done' | 'error' | 'cancelled'} TurnState */
 /**
  * @typedef {{ id: string, projectId: string, project: string, agent: string, text: string, state: TurnState,
- *   result?: string, truncated?: boolean, error?: string, reason?: string, steeredBy?: string, partial?: string, startedAt: number, endedAt?: number }} BridgeTurn
+ *   result?: string, truncated?: boolean, error?: string, reason?: string, steeredBy?: string, partial?: string, cancelling?: boolean, startedAt: number, endedAt?: number }} BridgeTurn
  */
 
 const ENDED = new Set(['done', 'error', 'cancelled']);
@@ -91,9 +93,11 @@ const view = (/** @type {BridgeTurn} */ t) => ({
  *   poke: (projectId: string) => boolean | void,
  *   log?: (line: string) => void,
  *   takeMs?: number,
+ *   cancelMs?: number,
+ *   addProject?: (path: string) => Promise<{ id: string, name?: string, path?: string } | null>,
  * }} options `open`: brings the project's page up; `poke`: tells its pages there is something to take (false: it has none open).
  */
-export async function startClaudeBridge({ dir, projects, open, poke, useAgent = () => null, log = () => {}, takeMs = TAKE_MS }) {
+export async function startClaudeBridge({ dir, projects, open, poke, useAgent = () => null, log = () => {}, takeMs = TAKE_MS, cancelMs = CANCEL_MS, addProject }) {
   const token = randomBytes(24).toString('base64url');
   /** @type {Map<string, BridgeTurn>} */
   const turns = new Map();
@@ -130,10 +134,16 @@ export async function startClaudeBridge({ dir, projects, open, poke, useAgent = 
     if (text.length > TEXT_MAX) return [400, { error: `text is longer than ${TEXT_MAX} characters` }];
     const all = await projects();
     const lower = named.toLowerCase();
-    const found = all.find((p) => p.id === named || p.path === named)
+    let found = all.find((p) => p.id === named || p.path === named)
       ?? all.find((p) => p.name?.toLowerCase() === lower)
       ?? all.find((p) => p.path && p.path.split(/[\\/]/).pop()?.toLowerCase() === lower);
-    if (!found) return [404, { error: `no project "${named}" in OpenFilm`, projects: all.map((p) => p.name ?? p.id) }];
+    /* a folder not yet a project: opened as one, as File › Open Project does */
+    if (!found && addProject && isAbsolute(named)) {
+      try { found = await addProject(named); } catch (error) { return [400, { error: `"${named}" could not be opened as a project: ${error?.message ?? error}` }]; }
+    }
+    if (!found) {
+      return [404, { error: `no project "${named}" in OpenFilm (give its name, or the absolute path of a folder to open it as a project)`, projects: all.map((p) => p.name ?? p.id) }];
+    }
     /* the agent is made one of the app's (switched on in its menu), so the conversation goes on with it and says nothing of it being gone */
     const unusable = useAgent(agent);
     if (unusable) return [400, { error: unusable }];
@@ -171,6 +181,13 @@ export async function startClaudeBridge({ dir, projects, open, poke, useAgent = 
         settle(turn, { state: 'error', reason: 'chat_closed', error: 'the project\'s chat is closed, so the turn could not be stopped from here' });
         return [200, view(turn)];
       }
+      /* not ended here: the chat says when the agent has stopped (report), so this and the chat agree; if it does not, ended anyway */
+      turn.cancelling = true;
+      await new Promise((done) => {
+        const wake = () => { clearTimeout(timer); done(undefined); };
+        const timer = setTimeout(() => { waiting.get(turn.id)?.delete(wake); done(undefined); }, cancelMs);
+        waiting.set(turn.id, (waiting.get(turn.id) ?? new Set()).add(wake));
+      });
       settle(turn, { state: 'cancelled', reason: 'claude' });
       return [200, view(turn)];
     }
@@ -243,7 +260,7 @@ export async function startClaudeBridge({ dir, projects, open, poke, useAgent = 
         const { text, truncated } = clipResult(report.result);
         settle(turn, { state: 'done', result: text, truncated });
       } else if (report.state === 'cancelled') {
-        const reason = report.reason === 'user_steered' ? 'user_steered' : 'user_stopped';
+        const reason = turn.cancelling ? 'claude' : report.reason === 'user_steered' ? 'user_steered' : 'user_stopped';
         settle(turn, {
           state: 'cancelled', reason,
           ...(reason === 'user_steered' && report.steeredBy ? { steeredBy: tail(report.steeredBy) } : {}),
@@ -262,6 +279,19 @@ export async function startClaudeBridge({ dir, projects, open, poke, useAgent = 
       server.close();
       server.closeAllConnections?.();
     },
+  };
+}
+
+/**
+ * `useAgent` for a roster (null while the app is starting): the agent of a turn from the door is on for this run, with
+ * the person's own choices (which agents are shown, in Settings) left as they are.
+ */
+export function agentFrom(roster) {
+  return (id) => {
+    if (!roster) return 'agents not ready yet';
+    if (!roster.list().some((a) => a.id === id)) return `unknown agent "${id}"`;
+    roster.lend(id);
+    return null;
   };
 }
 

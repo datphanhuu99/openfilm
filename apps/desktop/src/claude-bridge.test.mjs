@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BRIDGE_FILE, RESULT_MAX, clipResult, openClaudeBridge, readBridgeFile, startClaudeBridge } from './claude-bridge.mjs';
+import { readFileSync } from 'node:fs';
+import { createRoster, readChoices } from './agent-roster.mjs';
+import { BRIDGE_FILE, RESULT_MAX, agentFrom, clipResult, openClaudeBridge, readBridgeFile, startClaudeBridge } from './claude-bridge.mjs';
 import { NOT_RUNNING, callTool, findBridge, handleLine, handleMessage } from '../scripts/claude-mcp.mjs';
 
 const PROJECTS = [{ id: 'p1', name: 'p2psender', path: '/home/x/Videos/OpenFilm/p2psender-intro' }, { id: 'p2', name: 'Other', path: '/home/x/Other' }];
@@ -102,7 +104,7 @@ test('a project whose agent is busy takes no second message', async () => {
 });
 
 test('a turn cancelled while it runs is stopped in the chat and ends as cancelled', async () => {
-  const { bridge, api } = await door();
+  const { bridge, api } = await door({ cancelMs: 40 });
   try {
     const { body: { turnId } } = await api('/prompt', { method: 'POST', body: { project: 'p1', text: 'long' } });
     bridge.take('p1');
@@ -114,6 +116,34 @@ test('a turn cancelled while it runs is stopped in the chat and ends as cancelle
     assert.equal(bridge.report('p1', { turnId, state: 'done', result: 'late' }), false);
     assert.equal((await api(`/result?turnId=${turnId}`)).body.state, 'cancelled');
     assert.equal((await api('/cancel', { method: 'POST', body: { turnId: 'nope' } })).status, 404);
+  } finally { bridge.close(); }
+});
+
+test('a cancel waits for the chat to say the agent stopped, then ends as cancelled by claude with what it had', async () => {
+  const { bridge, api } = await door({ cancelMs: 3000 });
+  try {
+    const turnId = await running(api, bridge);
+    const pending = api('/cancel', { method: 'POST', body: { turnId } });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal((await api(`/status?turnId=${turnId}`)).body.state, 'running', 'not settled before the chat confirms');
+    bridge.report('p1', { turnId, state: 'cancelled', reason: 'user_stopped', partial: 'had this' });
+    const r = (await pending).body;
+    assert.deepEqual([r.state, r.reason, r.partial], ['cancelled', 'claude', 'had this']);
+  } finally { bridge.close(); }
+});
+
+test('a project given as an absolute folder not yet in the list is opened as one', async () => {
+  const added = [];
+  const { bridge, api } = await door({ addProject: async (path) => { added.push(path); return { id: 'p9', name: 'Fresh', path }; } });
+  try {
+    const r = await api('/prompt', { method: 'POST', body: { project: '/home/x/Fresh', text: 'hi' } });
+    assert.equal(r.status, 202);
+    assert.deepEqual(added, ['/home/x/Fresh']);
+    assert.equal(r.body.project, 'Fresh');
+    const none = await api('/prompt', { method: 'POST', body: { project: 'nothing', text: 'hi' } });
+    assert.equal(none.status, 404);
+    assert.match(none.body.error, /absolute path/);
+    assert.equal(added.length, 1, 'a name is not opened');
   } finally { bridge.close(); }
 });
 
@@ -286,4 +316,27 @@ test('the agent a prompt names is made one of the app\'s, or refused when it is 
     assert.match(refused.body.error, /unknown agent/);
     assert.deepEqual(bridge.take('p2'), []);
   } finally { bridge.close(); }
+});
+
+test('an agent of a turn from the door is lent for the run: the person\'s agents.json does not change', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'of-lend-'));
+  const r = createRoster({
+    dataDir: dir, localAgents: async () => [], openSignIn: async () => ({ ok: true }), closeSessions() {},
+    seal: (t) => Buffer.from(t), unseal: (d) => d.toString(), onChange() {},
+  });
+  r.setShown('kimi', false);
+  const file = join(dir, 'agents.json');
+  const before = readFileSync(file, 'utf8');
+  const use = agentFrom(r);
+  assert.equal(use('kimi'), null);
+  assert.equal(r.list().find((a) => a.id === 'kimi').shown, true, 'on for this run');
+  assert.equal(readFileSync(file, 'utf8'), before, 'the person\'s choice is not written');
+  assert.equal(readChoices(dir).shown.kimi, false);
+  assert.equal(use('nobody'), 'unknown agent "nobody"');
+  r.setShown('kimi', false);
+  assert.equal(r.list().find((a) => a.id === 'kimi').shown, false, 'switched off by the person: off');
+});
+
+test('the agent of a turn while the roster is not made yet is "not ready", not "unknown"', () => {
+  assert.equal(agentFrom(null)('kimi'), 'agents not ready yet');
 });

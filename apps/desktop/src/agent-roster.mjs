@@ -267,7 +267,10 @@ export function createRoster(deps) {
   };
   /** The own models that have a key: the ones the agent can use. */
   const keyed = () => (choices.byok?.models ?? []).filter((m) => keyOf(m.id));
-  const enabled = (id) => Boolean(choices.shown[id]) && !choices.disconnected.includes(id);
+  /* agents lent for this run (`lend`): on as far as this run goes, never written to the person's choices */
+  const lent = new Set();
+  const isShown = (id) => Boolean(choices.shown[id]) || lent.has(id);
+  const enabled = (id) => isShown(id) && !choices.disconnected.includes(id);
 
   function stateOf(id) {
     if (id === 'openfilm') return {
@@ -282,7 +285,7 @@ export function createRoster(deps) {
         return { status: 'missing', install: found.install ?? null, setupRequired: found.setupRequired ?? null, app: found.app ?? null, installer: found.installer ?? null,
           ...(live.installing[id] ? { installing: true } : {}), ...where };
       }
-      if (choices.disconnected.includes(id) || !choices.shown[id]) return { status: 'off', ...where };
+      if (choices.disconnected.includes(id) || !isShown(id)) return { status: 'off', ...where };
       if (found.signedIn === false) return { status: live.waiting[id] ? 'waiting' : 'sign-in', ...where };
       return { status: 'ready', ...where, ...(found.account ? { account: { ...found.account } } : {}), ...(found.problem ? { problem: found.problem } : {}),
         ...(found.outdated ? { outdated: { ...found.outdated } } : {}),
@@ -297,7 +300,7 @@ export function createRoster(deps) {
     return AGENT_IDS.map((id) => ({
       id,
       name: AGENT_DEFINITIONS[id].name,
-      shown: choices.shown[id] ?? false,
+      shown: isShown(id),
       ...stateOf(id),
       ...(live.errors[id] ? { error: live.errors[id] } : {}),
       ...(live.connectionIssues[id] ? { connectionIssue: { ...live.connectionIssues[id] } } : {}),
@@ -571,8 +574,17 @@ export function createRoster(deps) {
       return report;
     },
 
+    /** Switches an agent on for this run only (a turn from Claude Code's door): the person's choices (agents.json) are not touched. */
+    lend(id) {
+      if (!isAgentId(id) || lent.has(id) || choices.shown[id]) return;
+      lent.add(id);
+      changed();
+      if (enabled(id) && deps.localAgent) void lookAgain(id, () => enabled(id));
+    },
+
     setShown(id, shown) {
       if (!isAgentId(id)) return;
+      lent.delete(id);
       revision.set(id, (revision.get(id) ?? 0) + 1);
       save({ ...choices, shown: { ...choices.shown, [id]: shown === true } });
       if (id === 'openfilm') { if (shown) void deps.openfilm?.refresh(); }
